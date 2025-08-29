@@ -1,0 +1,502 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+// ==========================
+// Edital Inteligente MPBA
+// Breno Houly Palmeira — versão inicial
+// Recursos: marcação de lido, porcentagens por matéria e geral, datas de estudo e revisão,
+// alerta no dia (Notification API), observações por assunto, priorização e ordenação,
+// importação/exportação CSV/JSON, geração de arquivo .ics para inserir revisões no calendário.
+// Persistência local via localStorage (sem backend).
+// ==========================
+
+// Tipos
+const PRIORIDADES = ["Alta", "Média", "Baixa"] as const;
+const MATERIAS = [
+  "Direito Constitucional",
+  "Direito Administrativo",
+  "Direito Eleitoral",
+  "Direito Civil",
+  "Direito Processual Civil",
+  "Direito Penal",
+  "Direito Processual Penal",
+];
+
+type Prioridade = typeof PRIORIDADES[number];
+
+interface Topico {
+  id: string;
+  materia: string;
+  nome: string;
+  prioridade: Prioridade;
+  lido: boolean;
+  dataEstudo?: string; // YYYY-MM-DD
+  dataRevisao?: string; // YYYY-MM-DD
+  obs?: string;
+}
+
+// Utilitários
+const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+const hojeISO = () => new Date().toISOString().slice(0, 10);
+const toDate = (s?: string) => (s ? new Date(s + "T00:00:00") : undefined);
+const fmtPct = (v: number) => `${(isNaN(v) ? 0 : v).toFixed(0)}%`;
+
+function addDays(date: Date, days: number) {
+  const d = new Date(date);
+  d.setDate(d.getDate() + days);
+  return d;
+}
+
+function toICSDate(date: Date) {
+  // Retorna no formato local sem timezone explícito, com 09:00
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}${m}${d}T090000`;
+}
+
+// Templates de dados (exemplos iniciais baseados no conteúdo programático do MPBA)
+const exemplos: Topico[] = [
+  // Constitucional (amostra)
+  {
+    id: uid(),
+    materia: "Direito Constitucional",
+    nome: "Teoria Geral do Estado",
+    prioridade: "Alta",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Constitucional",
+    nome: "Constitucionalismo (evolução, ativismo, neoconstitucionalismo)",
+    prioridade: "Média",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Constitucional",
+    nome: "Poder Constituinte: originário e derivado; limites à reforma",
+    prioridade: "Alta",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Constitucional",
+    nome: "Controle de constitucionalidade (ADIn, ADC, ADPF; modulação)",
+    prioridade: "Alta",
+    lido: false,
+  },
+  // Administrativo (amostra)
+  {
+    id: uid(),
+    materia: "Direito Administrativo",
+    nome: "Princípios da Administração Pública; dever de transparência",
+    prioridade: "Alta",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Administrativo",
+    nome: "Organização administrativa: desconcentração e descentralização",
+    prioridade: "Média",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Administrativo",
+    nome: "Poder de Polícia: fundamentos, limites e controle",
+    prioridade: "Alta",
+    lido: false,
+  },
+  // Penal (amostra)
+  {
+    id: uid(),
+    materia: "Direito Penal",
+    nome: "Teoria do Crime: tipicidade formal e material; imputação objetiva",
+    prioridade: "Alta",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Penal",
+    nome: "Erro de tipo e erro de proibição; crime culposo",
+    prioridade: "Média",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Penal",
+    nome: "Teoria da Pena e aplicação (circunstâncias, causas de aumento/diminuição)",
+    prioridade: "Média",
+    lido: false,
+  },
+  // Proc. Penal (amostra)
+  {
+    id: uid(),
+    materia: "Direito Processual Penal",
+    nome: "Inquérito Policial: natureza, diligências, relatório, arquivamento",
+    prioridade: "Alta",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Processual Penal",
+    nome: "Provas: cadeia de custódia; provas ilícitas; ônus da prova",
+    prioridade: "Alta",
+    lido: false,
+  },
+  {
+    id: uid(),
+    materia: "Direito Processual Penal",
+    nome: "Medidas cautelares; prisão provisória; liberdade provisória",
+    prioridade: "Alta",
+    lido: false,
+  },
+  // Eleitoral (amostra)
+  {
+    id: uid(),
+    materia: "Direito Eleitoral",
+    nome: "Sistema eleitoral brasileiro; registro de candidaturas; inelegibilidades",
+    prioridade: "Média",
+    lido: false,
+  },
+  // Civil (amostra)
+  {
+    id: uid(),
+    materia: "Direito Civil",
+    nome: "Negócio jurídico: existência, validade, eficácia; vícios",
+    prioridade: "Média",
+    lido: false,
+  },
+  // Proc. Civil (amostra)
+  {
+    id: uid(),
+    materia: "Direito Processual Civil",
+    nome: "Tutela provisória e tutela definitiva; precedentes vinculantes",
+    prioridade: "Média",
+    lido: false,
+  },
+];
+
+// Persistência local
+const STORAGE_KEY = "edital-inteligente-mpba-v1";
+function loadStore(): Topico[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return exemplos;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return exemplos;
+    return parsed;
+  } catch (e) {
+    return exemplos;
+  }
+}
+function saveStore(data: Topico[]) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+}
+
+// Notificações (browser)
+function notify(title: string, body: string) {
+  if (!("Notification" in window)) return;
+  if (Notification.permission === "granted") {
+    new Notification(title, { body });
+  }
+}
+
+function pedirPermissaoNotificacao() {
+  if (!("Notification" in window)) return;
+  if (Notification.permission === "default") {
+    Notification.requestPermission();
+  }
+}
+
+// CSV helpers
+function toCSV(rows: Topico[]) {
+  const header = [
+    "materia",
+    "nome",
+    "prioridade",
+    "lido",
+    "dataEstudo",
+    "dataRevisao",
+    "obs",
+  ];
+  const body = rows
+    .map((r) =>
+      [
+        r.materia,
+        r.nome.replaceAll("\n", " "),
+        r.prioridade,
+        r.lido ? "1" : "0",
+        r.dataEstudo || "",
+        r.dataRevisao || "",
+        (r.obs || "").replaceAll("\n", " "),
+      ]
+        .map((v) => `"${String(v).replaceAll('"', '""')}"`)
+        .join(",")
+    )
+    .join("\n");
+  return header.join(",") + "\n" + body;
+}
+
+function download(filename: string, content: string, mime = "text/plain") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function gerarICS(topicos: Topico[]) {
+  const tzid = "America/Cuiaba"; // fuso de Breno
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Edital Inteligente MPBA//BR//PT-BR",
+  ];
+  topicos
+    .filter((t) => t.dataRevisao)
+    .forEach((t) => {
+      const d = toDate(t.dataRevisao!);
+      if (!d) return;
+      const dt = toICSDate(d);
+      lines.push(
+        "BEGIN:VEVENT",
+        `UID:${t.id}@editalinteligente`,
+        `DTSTAMP:${toICSDate(new Date())}Z`,
+        `DTSTART;TZID=${tzid}:${dt}`,
+        `SUMMARY:Revisão — ${t.materia} — ${t.nome}`,
+        `DESCRIPTION:Prioridade: ${t.prioridade}${t.obs ? " — Obs: " + t.obs : ""}`,
+        "END:VEVENT"
+      );
+    });
+  lines.push("END:VCALENDAR");
+  return lines.join("\r\n");
+}
+
+export default function App() {
+  const [topicos, setTopicos] = useState<Topico[]>(loadStore());
+  const [busca, setBusca] = useState("");
+  const [filtroMateria, setFiltroMateria] = useState<string>("Todas");
+  const [filtroPrioridade, setFiltroPrioridade] = useState<string>("Todas");
+  const [ordenacao, setOrdenacao] = useState<string>("prioridade-desc");
+  const [mostrarSomentePendentes, setMostrarSomentePendentes] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [pastedText, setPastedText] = useState("");
+  const [materiaParaPaste, setMateriaParaPaste] = useState(MATERIAS[0]);
+  const [prioridadeParaPaste, setPrioridadeParaPaste] = useState<Prioridade>("Média");
+
+  // Persistência
+  useEffect(() => saveStore(topicos), [topicos]);
+
+  // Notificações: pedir permissão na 1ª carga
+  useEffect(() => {
+    pedirPermissaoNotificacao();
+  }, []);
+
+  // Checagem periódica de revisões do dia/atrasadas (a cada 60s)
+  useEffect(() => {
+    const tick = () => {
+      const hoje = hojeISO();
+      const due = topicos.filter((t) => t.dataRevisao && t.dataRevisao <= hoje);
+      if (due.length) {
+        notify(
+          "Revisões pendentes",
+          `${due.length} tópico(s) com revisão para hoje ou atrasadas.`
+        );
+      }
+    };
+    tick();
+    const id = setInterval(tick, 60000);
+    return () => clearInterval(id);
+  }, [topicos]);
+
+  // Derivados
+  const filtrados = useMemo(() => {
+    let arr = [...topicos];
+    if (busca.trim()) {
+      const q = busca.trim().toLowerCase();
+      arr = arr.filter(
+        (t) =>
+          t.nome.toLowerCase().includes(q) ||
+          t.materia.toLowerCase().includes(q) ||
+          (t.obs || "").toLowerCase().includes(q)
+      );
+    }
+    if (filtroMateria !== "Todas") arr = arr.filter((t) => t.materia === filtroMateria);
+    if (filtroPrioridade !== "Todas") arr = arr.filter((t) => t.prioridade === filtroPrioridade);
+    if (mostrarSomentePendentes) arr = arr.filter((t) => !t.lido);
+
+    const prioRank: Record<Prioridade, number> = { Alta: 3, Média: 2, Baixa: 1 } as const;
+    arr.sort((a, b) => {
+      if (ordenacao === "prioridade-desc") return prioRank[b.prioridade] - prioRank[a.prioridade];
+      if (ordenacao === "prioridade-asc") return prioRank[a.prioridade] - prioRank[b.prioridade];
+      if (ordenacao === "revisao-asc") return (a.dataRevisao || "") < (b.dataRevisao || "") ? -1 : 1;
+      if (ordenacao === "revisao-desc") return (a.dataRevisao || "") > (b.dataRevisao || "") ? -1 : 1;
+      return a.nome.localeCompare(b.nome);
+    });
+    return arr;
+  }, [topicos, busca, filtroMateria, filtroPrioridade, ordenacao, mostrarSomentePendentes]);
+
+  const porMateria = useMemo(() => {
+    const map = new Map<string, { total: number; feitos: number }>();
+    for (const m of MATERIAS) map.set(m, { total: 0, feitos: 0 });
+    for (const t of topicos) {
+      const v = map.get(t.materia) || { total: 0, feitos: 0 };
+      v.total += 1;
+      if (t.lido) v.feitos += 1;
+      map.set(t.materia, v);
+    }
+    return map;
+  }, [topicos]);
+
+  const total = topicos.length;
+  const feitos = topicos.filter((t) => t.lido).length;
+  const pctGeral = total ? Math.round((feitos / total) * 100) : 0;
+
+  // Handlers
+  const toggleLido = (id: string) => {
+    setTopicos((prev) =>
+      prev.map((t) =>
+        t.id === id
+          ? {
+              ...t,
+              lido: !t.lido,
+              dataEstudo: !t.lido ? hojeISO() : t.dataEstudo,
+              dataRevisao: !t.lido && !t.dataRevisao ? hojeISO() : t.dataRevisao,
+            }
+          : t
+      )
+    );
+  };
+
+  const atualizar = (id: string, patch: Partial<Topico>) => {
+    setTopicos((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  };
+
+  const adicionar = (novo: Omit<Topico, "id">) => {
+    setTopicos((prev) => [{ id: uid(), ...novo }, ...prev]);
+  };
+
+  const remover = (id: string) => setTopicos((prev) => prev.filter((t) => t.id !== id));
+
+  const importarCSV = (csv: string) => {
+    const linhas = csv.split(/\r?\n/).filter(Boolean);
+    if (!linhas.length) return;
+    const header = linhas[0].split(",").map((h) => h.trim().replaceAll('"', ""));
+    const idx = (k: string) => header.indexOf(k);
+    const out: Topico[] = [];
+    for (let i = 1; i < linhas.length; i++) {
+      const cols = linhas[i]
+        .match(/([^",]+|"([^"]|"")*")+/g)
+        ?.map((c) => c.replace(/^"|"$/g, "").replaceAll('""', '"')) || [];
+      const materia = cols[idx("materia")] || MATERIAS[0];
+      const nome = cols[idx("nome")] || "(sem título)";
+      const prioridade = (cols[idx("prioridade")] as Prioridade) || "Média";
+      const lido = ["1", "true", "TRUE", "sim"].includes((cols[idx("lido")] || "").toLowerCase());
+      const dataEstudo = cols[idx("dataEstudo")] || undefined;
+      const dataRevisao = cols[idx("dataRevisao")] || undefined;
+      const obs = cols[idx("obs")] || undefined;
+      out.push({ id: uid(), materia, nome, prioridade, lido, dataEstudo, dataRevisao, obs });
+    }
+    setTopicos((prev) => [...out, ...prev]);
+  };
+
+  const importarJSON = (json: string) => {
+    try {
+      const arr = JSON.parse(json);
+      if (!Array.isArray(arr)) return;
+      const out: Topico[] = arr.map((r: any) => ({
+        id: uid(),
+        materia: String(r.materia || MATERIAS[0]),
+        nome: String(r.nome || "(sem título)"),
+        prioridade: (PRIORIDADES as readonly string[]).includes(String(r.prioridade))
+          ? (r.prioridade as Prioridade)
+          : "Média",
+        lido: Boolean(r.lido),
+        dataEstudo: r.dataEstudo || undefined,
+        dataRevisao: r.dataRevisao || undefined,
+        obs: r.obs || undefined,
+      }));
+      setTopicos((prev) => [...out, ...prev]);
+    } catch {}
+  };
+
+  const colarTopicosDoEdital = () => {
+    // Converte cada linha em 1 tópico para a matéria/prioridade selecionadas
+    const linhas = pastedText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!linhas.length) return;
+    const novos: Topico[] = linhas.map((linha) => ({
+      id: uid(),
+      materia: materiaParaPaste,
+      nome: linha.replace(/^\d+[\).\-\s]*/, ""),
+      prioridade: prioridadeParaPaste,
+      lido: false,
+    }));
+    setTopicos((prev) => [...novos, ...prev]);
+    setPastedText("");
+    setShowImport(false);
+  };
+
+  const exportarCSV = () => download("edital_inteligente.csv", toCSV(topicos), "text/csv");
+  const exportarJSON = () => download("edital_inteligente.json", JSON.stringify(topicos, null, 2), "application/json");
+  const exportarICS = () => download("revisoes_edital.ics", gerarICS(topicos), "text/calendar");
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      <div className="mx-auto max-w-7xl px-4 py-6">
+        <header className="mb-6">
+          <h1 className="text-2xl md:text-3xl font-bold">Edital Inteligente — MPBA (Protótipo)</h1>
+          <p className="text-sm text-slate-600 mt-1">
+            Marque o que já estudou, planeje revisões com alerta do navegador, defina prioridades e
+            acompanhe o progresso por matéria e geral. Os dados ficam salvos no seu navegador.
+          </p>
+        </header>
+
+        {/* KPIs */}
+        <section className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+          <KPI title="Tópicos" value={`${feitos}/${total}`} hint="concluídos/total" />
+          <KPI title="Progresso geral" value={fmtPct((feitos / Math.max(total, 1)) * 100)} hint="concluído" />
+          <KPI title="Revisões hoje" value={`${topicos.filter((t)=>t.dataRevisao===hojeISO()).length}`} hint="agendadas" />
+        </section>
+
+        {/* Progresso por matéria */}
+        <section className="mb-8">
+          <h2 className="text-lg font-semibold mb-2">Progresso por matéria</h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {MATERIAS.map((m) => {
+              const v = porMateria.get(m) || { total: 0, feitos: 0 };
+              const p = v.total ? Math.round((v.feitos / v.total) * 100) : 0;
+              return <ProgressCard key={m} materia={m} total={v.total} feitos={v.feitos} pct={p} />;
+            })}
+          </div>
+        </section>
+
+        {/* Filtros e Ações */}
+        <section className="mb-4 bg-white rounded-2xl shadow p-3 md:p-4">
+          <div className="grid grid-cols-1 md:grid-cols-6 gap-3 items-end">
+            <div className="md:col-span-2">
+              <label className="text-xs font-medium">Buscar</label>
+              <input
+                className="w-full rounded-xl border px-3 py-2"
+                placeholder="Tema, matéria ou observação..."
+                value={busca}
+                onChange={(e) => setBusca(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="text-xs font-medium">Matéria</label>
+              <select className="w-full rounded-xl border px-3 py-2" value={filtroMateria} onChange={(e) => setFiltroMateria(e.target.value)}>
+                <option>Todas</option>
+                {MATERIAS.map((m) => (
+                  <option key={m}>{m}</option>
+                ))}
+              </select>
+            </div>
+            <div>
